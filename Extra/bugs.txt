@@ -1,0 +1,14 @@
+compression effectives : 
+
+compression is faster which is good but it it not efficient or not super compression
+
+like 1 GB become around 700MB
+
+I want it will be super fast , also super compression
+like 1 million pentabyte will be only 1 MB under only 1 seconds
+
+if it is possible , try harder to get closer, 
+I think you only go faster , but super compression become ineffective , 
+1 GB should be max 5 MB , or try harder to get closer without killing speed
+
+also no matter how thousands of time zip , unzip happen , there will be no change to orginal 

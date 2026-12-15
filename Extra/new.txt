@@ -1,0 +1,20 @@
+folders or files can be hidden
+
+can use . or _ infront of files or folder name 
+but it will compress them too . 
+it will not ignore any files even if its hidden
+
+and reminder , 
+it should be cross platform support
+
+thanks , add another features : 
+
+for big size files or folders
+
+I don't know how much percentage of progress  is done when it is zipping or unzipping
+
+also for multiple folders or files
+
+I don't know how many files or folders are zipping or unzipiing along with percentage of progress. 
+
+so add this features, so I can see the progress in percentages

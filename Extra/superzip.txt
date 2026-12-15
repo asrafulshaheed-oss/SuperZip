@@ -1,0 +1,198 @@
+first , let's talk about rules
+
+you can't go outside of this directory , all your work , files, temp files , test , everything will be only here
+but you can only go outside of this directory only for analyzing purpose or looking purpose
+
+you can copy any files or folder to here only if you want without harming original
+you can do online deep research about anything
+you can download anyfiles or tools for the projects only in this directory 
+
+You need to update progress of your work every 5 minutes in progress folder (create folder if not there ) 
+now why ? because I can shift the whole project to another ai agent to do rest of the work
+so all technichal details , all success and fails , what need to upgrage , what need to do , what need to test next should be there
+wait , remember you need to do it at least every 5 minutes
+
+You have to use advanced algorithm , advanced coding , time complexity concepts, competitive programming for fastest execution of the code. 
+also it will be parallel , not linear without causing hang or system freeze , you can use space complexity too . 
+  use advanced programming , advanced coding , competitive programming , use time and space complexity concepts ,
+  use advanced compression and uncompression concepts etc 
+you can do deep research about anything . 
+
+
+let's talk about project: superzip.py
+
+superzip.py is alternative for winrar , 7zip.
+
+winrar , 7 zip  are traditionally slow , need lot of time if file size is big
+also they can't compress effectively that result : 10 GB file size , they can only make it like 7-8 GB
+
+
+superzip.py will be solution for them 
+It will be super fast, work in parallel 
+It will compress super effectively 
+it can turn 1 million pentabyte to 1 MB in 1 seconds 
+if it is not possible , then try harder to get closer as much you can 
+
+note: it can zip any size of and any type of any files or it can zip any size of folders 
+folder can have folder into folder , folder into folder
+so size , folders into folders loop doesn't matter
+
+features : 
+
+it will support any linux distros , windows , macbook , android , ios
+so it is cross platform 
+
+it is not mandatory to use password but any body can use password to zip 
+
+password rules: 
+
+password can be any length , from only 2 keys to 20 keys like it can be only 12 or kk or KK or even 22222222ddddjkkkkkk899999KKKKKKKlLLLLLLddddd
+no hard rules like must capital or small letters or numbers or any symbol or signs
+user can set any password length 2 to 20 
+
+superzip.py [any size of any folder / any file ] 
+it will ask then wanna set password? ( y / n ) 
+by default it is n , so if user type n and hit enter or if user just hit enter without type anything , it will not use any password
+if y and then hit enter , it will be like
+password: [user will type password 2 to 20 keys]
+
+superzip.py [any size of any folder / any file ] --pass [any password 2 to 20 keys ]
+then it will just start doing the job
+
+now unzip rules:
+
+For no password protection zip: 
+
+superzip.py --unzip [any size of any folder / any file ] 
+
+then it will be unzipped
+
+For password protection zip: 
+
+superzip.py --unzip [any size of any folder / any file ] 
+then it will for password
+password: [user will type password 2 to 20 keys]
+password must should match . 
+if not match superzip.py will show error messeages 
+
+it will be like this : 
+
+superzip.py --unzip Boss 
+password: [user type wrong password]
+Password doesn't match , try again or press ctrl + c to exit . 
+password: 
+
+it will be continuos untill user type authentic password or press ctrl + c.
+
+superzip.py --unzip [any size of any folder / any file ] --pass [any password 2 to 20 keys ]
+then it will just start doing the job if password match , if not match 
+Password doesn't match , try again or press ctrl + c to exit . 
+password: 
+it will be continuos untill user type authentic password or press ctrl + c.
+
+
+
+superzip.py will be uploaded to github, millions of people gonna use that in any operating system 
+only requirements python need to be installed , that's it 
+
+it will be superfast 
+just to reminder:
+
+You have to use advanced algorithm , advanced coding , time complexity concepts, competitive programming for fastest execution of the code. 
+also it will be parallel , not linear without causing hang or system freeze , you can use space complexity too . 
+you can do deep research about anything . 
+
+another reminder: 
+
+It will be super fast, work in parallel 
+It will compress super effectively 
+it can turn 1 million pentabyte to 1 MB in 1 seconds 
+if it is not possible , then try harder to get closer as much you can 
+
+
+another reminder again :
+
+it need to be super effective , super efficient, super fast, parallel, not linear ( without causing hang or system freeze to pc ) 
+
+quality of original files or folders will not drop or original files remain unchanged even after thousands time zip and unzip 
+
+continue
+
+another features : 
+
+superzip.py multiple folders or files
+
+before asking password, it will ask : want to combine them ?
+default is no , so hit enter or type n , then hit enter , will not combine them they will be just there , but zipped
+combine rule 1: 
+press y , then hit enter will combine them and it also ask for new combine zip name
+if user type name , then it will check , same name exist in same directory or not
+like: 
+combine name: Hello
+then it will be hello.zip
+or ,
+combine name: Hello.zip
+then it will be hello.zip
+or
+combine name: Hello.txt
+then it will be hello.txt.zip
+but suppose , hello.zip already exist 
+so it will say hello.zip already exist in same directory
+give another name please
+combine name: if user type again hello.zip or hello 
+ it will say hello.zip already exist in same directory
+give another name please
+combine name:
+
+combine rule 2: 
+if user don't type anything , just enter , then it will automatically name them : combine.zip
+if combine.zip already exist , then it will be combine1.zip
+if combine1.zip exist in same directory, then it will be combine2.zip and so on.
+
+then password rules will be applied 
+
+or it can be one line command like
+
+superzip.py multiple folders or files --combine --pass [any pass]
+
+it will follow combine rule 2
+
+superzip.py multiple folders or files --combine [combinename] --pass [any pass]
+
+it will follow combine rule 1
+
+finally password rules
+remember: combine only be asked if multiple folders or files selected for zip 
+
+before giving me final one , double check for any bugs or any possible issues. 
+
+to unzip it will create name of folder after combine name and files or folders will be there . 
+
+or no combine , just multiple zipped files or folders selected to unzip 
+it will just unzip them 
+you know the passwords rules if password applied
+
+what if , 3 zipped selected but one of them has password or two of them has passsword?
+
+then it will ask password first only for password protected zipped , 
+if user type wrong password , it will ask password again 
+if user type wrong password again(2nd time wrong password)  , then it will start to unzip not password protected zipped and after finish it will ask password again for password protected zipped files or it will tell user to use ctrl +c to exit without unzip password protected zip.
+
+another feature:
+
+-rm
+
+this flag will permanently remove original files or folders or multiple files or folders  after successful zipping. 
+or even permanently remove zip file/ files  after successful unzipping too . 
+
+
+
+another reminder : user can also use --location /path/to/dir  to put final zip or final unzip files / folders/multiples files , folders
+user can only put final zip or unzip in only one directory ,
+ by default it will same directory where user is located . like if user is in /path/to/specific dir , then it will only keep zip or unzip files or folders  right there , though superzip.py can be anywhere
+
+also user can use just  /path/to/dir/[target files/ folders or multiple target similar to multiple files or folders to zip them . 
+
+like python superzip.py /path/to/dir/target files/folders  /path/to/another dir/target files/folders 2
+
+you know the rest 

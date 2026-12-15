@@ -1,0 +1,13 @@
+ /mnt/shared/All-Projects/Github_Projects/SuperZip/Extra/
+
+  read all the files here , it is a already finished project , 
+  analyze the whole dir:  /mnt/shared/All-Projects/Github_Projects/SuperZip/
+  read all files.try to understand the projects
+  
+  don't touch backup folder . 
+  actually bugs in bugs.txt still exist , you need to fix them : super compression without killing speed or even make it 
+  faster than ever while doing super compression ,
+  use advanced programming , advanced coding , competitive programming , use time and space complexity concepts ,
+  use advanced compression and uncompression concepts etc c
+  remember to follow all the rules update progress , all features should be intact
+  you workind directory: /mnt/shared/All-Projects/Github_Projects/SuperZip/
