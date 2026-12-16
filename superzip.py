@@ -13,7 +13,13 @@ Only Python 3 standard library is required (works on Linux, Windows, macOS,
 Android/Termux, iOS Python to the extent the platform allows subprocesses).
 
 Design highlights:
-  * Adaptive parallel compression (ProcessPoolExecutor) with bounded memory.
+  * Adaptive parallel compression (ThreadPoolExecutor, bounded memory) and
+    parallel extraction (ProcessPoolExecutor) with bounded memory.
+  * Content-aware chunking: fonts (26 MiB, scaled to the dictionary budget)
+    and HTML/text (16 MiB) use wide LZMA dictionary streams, everything else
+    uses 4 MiB chunks. Long-latency wide chunks are submitted first (LPT
+    schedule), and wide chunks take an LZMA-only nl64 fast path while narrow
+    chunks keep the full codec race.
   * Content-defined-by-chunk deduplication (keyed BLAKE2b when encrypted).
   * Per-chunk codec racing by full-strength sample: STORE / ZLIB-9 /
     LZMA2 (XZ, optional BCJ per-arch or DELTA pre-filter) / BZ2-9 /
@@ -73,7 +79,7 @@ try:  # Python 3.14+ stdlib (PEP 784); optional, guarded everywhere it is used
 except ImportError:
     _zstd_module = None
 
-__version__ = "1.6.0"
+__version__ = "2.0.0"
 
 MAGIC = b"SZP1\r\n\x1a\n"
 FOOTER_MAGIC = b"SZPEND1\n"
@@ -92,15 +98,14 @@ CODEC_ZSTD = 4
 # must extract on older Pythons. Decoding support is independent of this flag.
 _ZSTD_ENCODE = _zstd_module is not None and os.environ.get("SUPERZIP_NO_ZSTD") != "1"
 
-CHUNK_MIN = 512 * 1024
-CHUNK_MAX = 16 * 1024 * 1024
 # Per-chunk codec racing (see _compress_one): chunks up to this size are raced
 # on their full data; larger chunks race on spread-out sample windows.
 RACE_FULL_MAX = 192 * 1024
 RACE_WINDOW = 16 * 1024
 # Aggregate LZMA dictionary budget across workers (memory bound): the per-worker
-# dictionary cap is the largest power of two <= budget/workers, in [1MiB, 16MiB].
-DICT_BUDGET_BYTES = 256 * 1024 * 1024
+# dictionary cap is budget/workers (1 MiB granularity, clamped to [1, 32] MiB).
+# 416 MiB / 16 workers = 26 MiB, matching the 26 MiB font stream chunk.
+DICT_BUDGET_BYTES = 416 * 1024 * 1024
 # Precomputed C-speed screen table: delta-stride closeness (XOR byte < 16).
 _DELTA_SMALL_TAB = bytes(1 if _i < 16 else 0 for _i in range(256))
 SMALL_CHUNK_BATCH_MAX = 128 * 1024
@@ -752,7 +757,7 @@ def _race_sample(data):
     return b"".join(data[(last * i) // 3:(last * i) // 3 + seg] for i in range(4))
 
 
-def _compress_one(data, nonce, enc_key, dict_cap=1 << 24, bcj_hint=0):
+def _compress_one(data, nonce, enc_key, dict_cap=1 << 24, bcj_hint=0, fast=False):
     """Compress one chunk and optionally encrypt it. Returns (codec, blob).
 
     Codec selection by sample racing (O(sample) extra work, sample <=128 KiB):
@@ -762,6 +767,8 @@ def _compress_one(data, nonce, enc_key, dict_cap=1 << 24, bcj_hint=0):
     predicted winner matches a full-data oracle closely at ~1-6% overhead
     (less for larger chunks). Margins: zstd wins ties within 0.2% (3-6x faster
     per core than BT4 LZMA), bz2 must beat the LZMA sample by >1.5%.
+    fast=True is for known-compressible wide classes (fonts/HTML): it skips
+    the slower-codec sample races and goes straight to nl64 LZMA2.
     """
     n = len(data)
     if n == 0:
@@ -817,6 +824,17 @@ def _compress_one(data, nonce, enc_key, dict_cap=1 << 24, bcj_hint=0):
                 best_pre = pre
         if best_lzma_len is None:
             raise RuntimeError("lzma sample compression failed")
+        if fast:
+            # Known compressible wide class (fonts/text): skip the slower-codec
+            # sample races and go straight to the nl64/d32 LZMA config.
+            compressed = _lzma_compress(data, best_pre, dict_cap, nice_len=64)
+            if len(compressed) < n:
+                codec, out = CODEC_LZMA, compressed
+            else:
+                codec, out = CODEC_STORE, data
+            if enc_key is not None:
+                out = _xor_stream(enc_key, nonce, out)
+            return codec, out
         try:
             bz2_len = (
                 len(_bz2_module.compress(sample, 9))
@@ -888,8 +906,10 @@ def _compress_batch_job(payload):
     """Worker: compress a list of (idx, data, nonce, bcj_hint) items."""
     enc_key, items, dict_cap = payload
     results = []
-    for idx, data, nonce, bcj_hint in items:
-        codec, blob = _compress_one(data, nonce, enc_key, dict_cap, bcj_hint)
+    for idx, data, nonce, bcj_hint, fast in items:
+        codec, blob = _compress_one(
+            data, nonce, enc_key, dict_cap, bcj_hint, fast
+        )
         results.append((idx, codec, blob))
     return results
 
@@ -1044,36 +1064,17 @@ def _cpu_workers():
     return min(16, cpu - 1)
 
 
-def _choose_chunk_size(total_bytes, workers):
-    """Chunk size targeting ~workers*6 chunks (pow2), clamped [512KiB, 16MiB].
-
-    Larger chunks keep a bigger effective LZMA dictionary / zstd window
-    (long-range matches) and amortize per-chunk overhead, while keeping at
-    least ~3x workers chunks after pow2 rounding for parallel load balance
-    (a coarse chunk count leaves a long tail chunk on the last worker).
-    """
-    if total_bytes <= 0:
-        return CHUNK_MIN
-    target = max(1, workers * 6)
-    ideal = total_bytes // target
-    size = 1
-    while size < ideal:
-        size <<= 1
-    return max(CHUNK_MIN, min(CHUNK_MAX, size))
-
-
 def _dict_cap(workers):
     """Per-worker LZMA dictionary cap under an aggregate memory budget.
 
-    Encoder memory is roughly O(dict_size) per worker (measured ~5x dict
-    bytes for BT4), so dictionaries are budgeted in aggregate:
-    cap = largest power of two <= DICT_BUDGET_BYTES/workers, in [1MiB, 16MiB].
+    Encoder memory is roughly 5x dict_size per worker for BT4, so dictionaries
+    are budgeted in aggregate with 1 MiB granularity and capped at 32 MiB.
+    Wide font/text chunks consume the whole cap; narrow 4 MiB chunks get a
+    dictionary of min(len(data), cap) = up to 4 MiB.
     """
     budget = DICT_BUDGET_BYTES // max(1, workers)
-    cap = 1 << 20
-    while cap * 2 <= budget and cap < (1 << 24):
-        cap <<= 1
-    return cap
+    cap = max(1 << 20, (budget // (1 << 20)) << 20)
+    return min(cap, 32 << 20)
 
 
 def _shutdown_executor(executor, cancel=False):
@@ -1093,6 +1094,26 @@ def _shutdown_executor(executor, cancel=False):
         pass
 
 
+BASE_CHUNK = 4 * 1024 * 1024
+FONT_CHUNK = 26 * 1024 * 1024
+TEXT_CHUNK = 16 * 1024 * 1024
+FONT_CHUNK_EXTS = (
+    ".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2",
+    ".pfb", ".pfm", ".pfa", ".dfont", ".fon",
+)
+TEXT_CHUNK_EXTS = (".html", ".htm", ".xhtml")
+
+
+def _wide_limit_for(path, font_chunk, text_chunk):
+    """Wide stream limit for long-range-match friendly classes, else 0."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in FONT_CHUNK_EXTS:
+        return font_chunk
+    if ext in TEXT_CHUNK_EXTS:
+        return text_chunk
+    return 0
+
+
 def _compress_inputs_to_archive(
     abs_inputs, out_path, password, combined=False, strict_scan=False,
     progress_label=None
@@ -1104,10 +1125,16 @@ def _compress_inputs_to_archive(
     total_bytes = sum(r["s"] for r in records if r["t"] == "f")
     total_files = sum(1 for r in records if r["t"] == "f")
     workers = _cpu_workers()
-    chunk_size = _choose_chunk_size(total_bytes, workers)
+    chunk_size = BASE_CHUNK
+    dict_cap = _dict_cap(workers)
+    # Wide chunks use the full per-worker dictionary budget; on high-core
+    # machines the cap shrinks so wide streams shrink with it.
+    font_chunk = max(1 << 20, min(FONT_CHUNK, dict_cap))
+    text_chunk = max(1 << 20, min(TEXT_CHUNK, dict_cap))
+    wide_chunk = max(font_chunk, text_chunk)
 
     enc_key = auth_key = id_key = None
-    header = {"v": 1, "enc": 0, "chunk": chunk_size}
+    header = {"v": 1, "enc": 0, "chunk": font_chunk}
     if password is not None:
         kdf, master = _make_kdf_and_key(password)
         enc_key, auth_key, id_key = _derive_subkeys(master)
@@ -1188,7 +1215,7 @@ def _compress_inputs_to_archive(
             eff_workers = min(workers, max(1, total_bytes // (2 * 1024 * 1024)))
             if eff_workers > 1:
                 try:
-                    executor = concurrent.futures.ProcessPoolExecutor(
+                    executor = concurrent.futures.ThreadPoolExecutor(
                         max_workers=eff_workers
                     )
                     pool_workers = eff_workers
@@ -1197,10 +1224,11 @@ def _compress_inputs_to_archive(
                     executor = None
                     pool_workers = 0
 
-        dict_cap = _dict_cap(workers)
+        # Wide (up to 26 MiB) chunks must not be throttled to a handful in
+        # flight by a limit sized for 4 MiB chunks; budget by the largest chunk.
         max_inflight_bytes = max(
-            32 * 1024 * 1024,
-            min(384 * 1024 * 1024, max(1, pool_workers) * chunk_size * 2),
+            64 * 1024 * 1024,
+            min(512 * 1024 * 1024, max(1, pool_workers) * wide_chunk * 2),
         )
         max_pending_futures = max(1, pool_workers) * 2 + 2
 
@@ -1270,10 +1298,10 @@ def _compress_inputs_to_archive(
             batch_bytes = 0
             submit_items(items, nbytes)
 
-        def queue_chunk(idx, data, nonce, bcj_hint=0):
+        def queue_chunk(idx, data, nonce, bcj_hint=0, fast=False):
             nonlocal batch_bytes
             if len(data) <= SMALL_CHUNK_BATCH_MAX:
-                batch_buffer.append((idx, data, nonce, bcj_hint))
+                batch_buffer.append((idx, data, nonce, bcj_hint, fast))
                 batch_bytes += len(data)
                 if (
                     batch_bytes >= BATCH_MAX_BYTES
@@ -1281,7 +1309,7 @@ def _compress_inputs_to_archive(
                 ):
                     flush_batch()
             else:
-                submit_items([(idx, data, nonce, bcj_hint)], len(data))
+                submit_items([(idx, data, nonce, bcj_hint, fast)], len(data))
 
         solid_buf = bytearray()
         solid_idx = None
@@ -1299,17 +1327,20 @@ def _compress_inputs_to_archive(
             nonce = os.urandom(16) if enc_key is not None else None
             nonce_hex = nonce.hex() if nonce is not None else ""
             pending_details[idx] = (len(data), nonce_hex, digest)
-            queue_chunk(idx, data, nonce)
+            queue_chunk(idx, data, nonce, 0, cur_solid_limit != chunk_size)
 
-        def append_solid(data, spans):
-            nonlocal solid_buf, solid_idx
+        cur_solid_limit = chunk_size
+
+        def append_solid(data, spans, limit):
+            nonlocal solid_buf, solid_idx, cur_solid_limit
             pos = 0
             n = len(data)
             while pos < n:
                 if solid_idx is None:
                     solid_idx = len(chunk_meta)
+                    cur_solid_limit = limit
                     chunk_meta.append(None)
-                space = chunk_size - len(solid_buf)
+                space = limit - len(solid_buf)
                 if space <= 0:
                     flush_solid_chunk()
                     continue
@@ -1327,106 +1358,157 @@ def _compress_inputs_to_archive(
                 else:
                     spans.append([solid_idx, offset, take])
                 pos += take
-                if len(solid_buf) >= chunk_size:
+                if len(solid_buf) >= limit:
                     flush_solid_chunk()
 
         try:
             file_records = [r for r in records if r["t"] == "f"]
-            direct_records = []
-            solid_records = []
-            for rec in file_records:
-                if rec["s"] < chunk_size:
-                    solid_records.append(rec)
-                else:
-                    direct_records.append(rec)
+
+            # LPT scheduling: longest chunks (large font files, then font
+            # solid streams, then text) are read and submitted first so they
+            # never form a long tail behind short narrow chunks.
+            wide_recs = [
+                r for r in file_records
+                if _wide_limit_for(r["p"], font_chunk, text_chunk)
+            ]
+            wide_recs.sort(key=lambda r: (
+                -_wide_limit_for(r["p"], font_chunk, text_chunk), r["p"]
+            ))
+            narrow_recs = [
+                r for r in file_records
+                if not _wide_limit_for(r["p"], font_chunk, text_chunk)
+            ]
+            wide_direct = sorted(
+                (
+                    r for r in wide_recs
+                    if r["s"] >= _wide_limit_for(r["p"], font_chunk, text_chunk)
+                ),
+                key=lambda r: -r["s"],
+            )
+            wide_solid = [
+                r for r in wide_recs
+                if r["s"] < _wide_limit_for(r["p"], font_chunk, text_chunk)
+            ]
+            narrow_direct = sorted(
+                (r for r in narrow_recs if r["s"] >= chunk_size),
+                key=lambda r: -r["s"],
+            )
+            narrow_solid = [r for r in narrow_recs if r["s"] < chunk_size]
 
             # Large files keep independent, deduplicated chunk references.
-            for rec in direct_records:
-                abs_path = rec["abs"]
-                chunks = []
-                read_total = 0
-                file_bcj_hint = 0
-                try:
-                    with open(abs_path, "rb") as in_fp:
-                        while True:
-                            data = in_fp.read(chunk_size)
-                            if not data:
-                                break
-                            if not chunks and not file_bcj_hint:
-                                # Sniff the file header once so later chunks of
-                                # this file (which contain no header) can still
-                                # race the right BCJ filter.
-                                file_bcj_hint = _detect_bcj_filter(data)
-                            digest = _chunk_digest_hex(data, id_key)
-                            idx = dedupe.get(digest)
-                            if idx is None:
-                                idx = len(chunk_meta)
-                                dedupe[digest] = idx
-                                chunk_meta.append(None)
-                                nonce = (
-                                    os.urandom(16) if enc_key is not None else None
-                                )
-                                nonce_hex = (
-                                    nonce.hex() if nonce is not None else ""
-                                )
-                                pending_details[idx] = (
-                                    len(data), nonce_hex, digest
-                                )
-                                queue_chunk(idx, data, nonce, file_bcj_hint)
-                            else:
-                                # Duplicate chunk reused; its input bytes are
-                                # already accounted for, so count them now.
-                                completed_bytes += len(data)
-                                progress.update(completed_bytes, processed_files)
-                            chunks.append(idx)
-                            read_total += len(data)
-                except OSError as exc:
-                    raise SuperZipError("Cannot read %s: %s" % (abs_path, exc))
-                rec["s"] = read_total
-                rec["c"] = chunks
-                processed_files += 1
-                progress.update(completed_bytes, processed_files)
-
-            # Small files are packed into shared solid chunks (path order) so
-            # LZMA sees cross-file context; entries use span references.
-            for rec in solid_records:
-                abs_path = rec["abs"]
-                spans = []
-                read_total = 0
-                try:
-                    with open(abs_path, "rb") as in_fp:
-                        data = in_fp.read(chunk_size + 1)
-                        if len(data) <= chunk_size:
-                            read_total = len(data)
-                            if read_total:
+            def run_direct(recs):
+                nonlocal completed_bytes, processed_files
+                for rec in recs:
+                    abs_path = rec["abs"]
+                    chunks = []
+                    read_total = 0
+                    file_bcj_hint = 0
+                    read_size = (
+                        _wide_limit_for(rec["p"], font_chunk, text_chunk)
+                        or chunk_size
+                    )
+                    try:
+                        with open(abs_path, "rb") as in_fp:
+                            while True:
+                                data = in_fp.read(read_size)
+                                if not data:
+                                    break
+                                if not chunks and not file_bcj_hint:
+                                    # Sniff the file header once so later chunks of
+                                    # this file (which contain no header) can still
+                                    # race the right BCJ filter.
+                                    file_bcj_hint = _detect_bcj_filter(data)
                                 digest = _chunk_digest_hex(data, id_key)
-                                dedupe_key = (read_total, digest)
-                                cached = solid_file_dedupe.get(dedupe_key)
-                                if cached is not None:
-                                    spans = [list(s) for s in cached]
-                                    completed_bytes += read_total
-                                    progress.update(
-                                        completed_bytes, processed_files
+                                idx = dedupe.get(digest)
+                                if idx is None:
+                                    idx = len(chunk_meta)
+                                    dedupe[digest] = idx
+                                    chunk_meta.append(None)
+                                    nonce = (
+                                        os.urandom(16) if enc_key is not None else None
+                                    )
+                                    nonce_hex = (
+                                        nonce.hex() if nonce is not None else ""
+                                    )
+                                    pending_details[idx] = (
+                                        len(data), nonce_hex, digest
+                                    )
+                                    queue_chunk(
+                                        idx, data, nonce, file_bcj_hint,
+                                        read_size != chunk_size,
                                     )
                                 else:
-                                    append_solid(data, spans)
-                                    solid_file_dedupe[dedupe_key] = [
-                                        list(s) for s in spans
-                                    ]
-                        else:
-                            # File grew after scanning; stream it safely.
-                            piece = data
-                            while piece:
-                                append_solid(piece, spans)
-                                read_total += len(piece)
-                                piece = in_fp.read(1024 * 1024)
-                except OSError as exc:
-                    raise SuperZipError("Cannot read %s: %s" % (abs_path, exc))
-                rec["s"] = read_total
-                rec["r"] = spans
-                processed_files += 1
-                progress.update(completed_bytes, processed_files)
+                                    # Duplicate chunk reused; its input bytes are
+                                    # already accounted for, so count them now.
+                                    completed_bytes += len(data)
+                                    progress.update(completed_bytes, processed_files)
+                                chunks.append(idx)
+                                read_total += len(data)
+                    except OSError as exc:
+                        raise SuperZipError("Cannot read %s: %s" % (abs_path, exc))
+                    rec["s"] = read_total
+                    rec["c"] = chunks
+                    processed_files += 1
+                    progress.update(completed_bytes, processed_files)
 
+
+            # Small files are packed into shared solid chunks grouped by
+            # content class; fonts use wide streams (long-range glyph matches),
+            # the rest chunk_size streams (fast dictionary resets).
+            def run_solid(recs):
+                nonlocal completed_bytes, processed_files
+                solid_limit = chunk_size
+                for rec in recs:
+                    abs_path = rec["abs"]
+                    spans = []
+                    read_total = 0
+                    limit = (
+                        _wide_limit_for(rec["p"], font_chunk, text_chunk)
+                        or chunk_size
+                    )
+                    if solid_limit != limit:
+                        flush_solid_chunk()
+                        solid_limit = limit
+                    try:
+                        with open(abs_path, "rb") as in_fp:
+                            data = in_fp.read(limit + 1)
+                            if len(data) <= limit:
+                                read_total = len(data)
+                                if read_total:
+                                    digest = _chunk_digest_hex(data, id_key)
+                                    dedupe_key = (read_total, digest)
+                                    cached = solid_file_dedupe.get(dedupe_key)
+                                    if cached is not None:
+                                        spans = [list(s) for s in cached]
+                                        completed_bytes += read_total
+                                        progress.update(
+                                            completed_bytes, processed_files
+                                        )
+                                    else:
+                                        append_solid(data, spans, limit)
+                                        solid_file_dedupe[dedupe_key] = [
+                                            list(s) for s in spans
+                                        ]
+                            else:
+                                # File grew after scanning; stream it safely.
+                                piece = data
+                                while piece:
+                                    append_solid(piece, spans, limit)
+                                    read_total += len(piece)
+                                    piece = in_fp.read(1024 * 1024)
+                    except OSError as exc:
+                        raise SuperZipError("Cannot read %s: %s" % (abs_path, exc))
+                    rec["s"] = read_total
+                    rec["r"] = spans
+                    processed_files += 1
+                    progress.update(completed_bytes, processed_files)
+
+
+            run_direct(wide_direct)
+            run_solid(wide_solid)
+            flush_solid_chunk()
+            run_direct(narrow_direct)
+            run_solid(narrow_solid)
             flush_solid_chunk()
             flush_batch()
             drain_one(True)

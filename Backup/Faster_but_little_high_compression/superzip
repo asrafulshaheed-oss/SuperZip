@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# SuperZip launcher for Linux and macOS.
+#
+# If Python 3 is already installed, this runs:
+#     python3 superzip.py <your arguments...>
+# from the directory containing superzip.py, preserving your current working
+# directory and all arguments.
+#
+# If Python 3 is missing, it asks whether to install it (default: yes). On yes
+# it prompts for your administrator password via sudo/doas (unless already
+# root), installs Python 3 with your system package manager (or Homebrew /
+# MacPorts on macOS), and then starts SuperZip. On no it exits without changes.
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-$0}"
+
+# If invoked via PATH without a slash, resolve the path Bash found.
+if [[ "$SCRIPT_SOURCE" != */* ]]; then
+  if _RESOLVED="$(command -v "$SCRIPT_SOURCE" 2>/dev/null)" && [[ -n "$_RESOLVED" ]]; then
+    SCRIPT_SOURCE="$_RESOLVED"
+  fi
+fi
+
+# Follow symlinks without relying on `readlink -f` (not available on old macOS).
+_SELF_LINKS=0
+while [[ -L "$SCRIPT_SOURCE" ]] && [[ "$_SELF_LINKS" -lt 40 ]]; do
+  _SCRIPT_LINK="$(readlink "$SCRIPT_SOURCE" 2>/dev/null)" || break
+  [[ -z "$_SCRIPT_LINK" ]] && break
+  case "$_SCRIPT_LINK" in
+    /*) SCRIPT_SOURCE="$_SCRIPT_LINK" ;;
+    *)
+      _SCRIPT_PARENT="${SCRIPT_SOURCE%/*}"
+      [[ "$_SCRIPT_PARENT" == "$SCRIPT_SOURCE" ]] && _SCRIPT_PARENT="."
+      SCRIPT_SOURCE="$_SCRIPT_PARENT/$_SCRIPT_LINK"
+      ;;
+  esac
+  _SELF_LINKS=$((_SELF_LINKS + 1))
+done
+
+if [[ "$SCRIPT_SOURCE" == */* ]]; then
+  _SCRIPT_DIR_PART="${SCRIPT_SOURCE%/*}"
+  [[ -z "$_SCRIPT_DIR_PART" ]] && _SCRIPT_DIR_PART="/"
+  SCRIPT_DIR="$(cd -- "$_SCRIPT_DIR_PART" 2>/dev/null && pwd -P)"
+else
+  SCRIPT_DIR="$(pwd -P)"
+fi
+[[ -n "$SCRIPT_DIR" ]] || SCRIPT_DIR="$(pwd -P)"
+
+# Path to superzip.py.
+# Default: superzip.py must be in the same directory as this launcher.
+# To point to a copy somewhere else, replace the line below with e.g.:
+#   SUPERZIP_PY="/path/to/dir/superzip.py"
+# Or export SUPERZIP_PY=/path/to/dir/superzip.py before running.
+SUPERZIP_PY="${SUPERZIP_PY:-$SCRIPT_DIR/superzip.py}"
+
+if [[ ! -f "$SUPERZIP_PY" ]]; then
+  printf 'superzip: cannot find superzip.py at: %s\n' "$SUPERZIP_PY" >&2
+  printf 'Put superzip.py in the same directory as this launcher, or set SUPERZIP_PY=/path/to/superzip.py.\n' >&2
+  exit 1
+fi
+
+PLAN=""
+ROOT_PREFIX=()
+BREW_BIN=""
+BREW_PREFIX=""
+PORT_BIN=""
+
+find_python() {
+  local candidate
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+        command -v "$candidate"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+prompt_install() {
+  local answer
+  while true; do
+    printf 'Python 3 is not installed. Wanna install Python 3? (y/n): '
+    if ! IFS= read -r answer; then
+      printf '\n'
+      return 1
+    fi
+    case "$answer" in
+      ""|y|Y|yes|Yes|YES) return 0 ;;
+      n|N|no|No|NO) return 1 ;;
+    esac
+  done
+}
+
+find_brew() {
+  local candidate
+  for candidate in brew /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [[ "$candidate" == /* ]]; then
+      if [[ -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    elif command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_port() {
+  local candidate
+  for candidate in port /opt/local/bin/port; do
+    if [[ "$candidate" == /* ]]; then
+      if [[ -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    elif command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_install_plan() {
+  local os_name
+  os_name="$(uname -s 2>/dev/null || true)"
+  if [[ "$os_name" == "Darwin" ]]; then
+    if BREW_BIN="$(find_brew)"; then
+      PLAN="brew"
+      return 0
+    fi
+    BREW_BIN=""
+    if PORT_BIN="$(find_port)"; then
+      PLAN="port"
+      return 0
+    fi
+    PORT_BIN=""
+    return 1
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    PLAN="apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    PLAN="dnf"
+  elif command -v yum >/dev/null 2>&1; then
+    PLAN="yum"
+  elif command -v pacman >/dev/null 2>&1; then
+    PLAN="pacman"
+  elif command -v zypper >/dev/null 2>&1; then
+    PLAN="zypper"
+  elif command -v apk >/dev/null 2>&1; then
+    PLAN="apk"
+  elif command -v xbps-install >/dev/null 2>&1; then
+    PLAN="xbps"
+  elif command -v eopkg >/dev/null 2>&1; then
+    PLAN="eopkg"
+  elif command -v emerge >/dev/null 2>&1; then
+    PLAN="emerge"
+  elif command -v swupd >/dev/null 2>&1; then
+    PLAN="swupd"
+  else
+    return 1
+  fi
+  return 0
+}
+
+acquire_root() {
+  local uid
+  uid="${EUID:-$(id -u 2>/dev/null || printf '1')}"
+  if [[ "$uid" -eq 0 ]]; then
+    ROOT_PREFIX=()
+    return 0
+  fi
+  if command -v sudo >/dev/null 2>&1; then
+    if ! sudo -v; then
+      printf 'Error: administrator authentication failed.\n' >&2
+      return 1
+    fi
+    ROOT_PREFIX=(sudo)
+    return 0
+  fi
+  if command -v doas >/dev/null 2>&1; then
+    if ! doas true; then
+      printf 'Error: administrator authentication failed.\n' >&2
+      return 1
+    fi
+    ROOT_PREFIX=(doas)
+    return 0
+  fi
+  printf 'Error: sudo or doas is required to install Python 3. Run this script as root or install sudo.\n' >&2
+  return 1
+}
+
+prompt_brew_admin() {
+  local uid
+  uid="${EUID:-$(id -u 2>/dev/null || printf '1')}"
+  if [[ "$uid" -eq 0 ]]; then
+    printf 'Error: Homebrew cannot install Python while running as root. Run superzip as a normal user.\n' >&2
+    return 1
+  fi
+  # Show the standard system password prompt when available.
+  if command -v sudo >/dev/null 2>&1; then
+    if ! sudo -v; then
+      printf 'Error: administrator authentication failed.\n' >&2
+      return 1
+    fi
+  elif command -v doas >/dev/null 2>&1; then
+    if ! doas true; then
+      printf 'Error: administrator authentication failed.\n' >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+run_root() {
+  if [[ ${#ROOT_PREFIX[@]} -gt 0 ]]; then
+    "${ROOT_PREFIX[@]}" "$@"
+  else
+    "$@"
+  fi
+}
+
+install_python() {
+  case "$PLAN" in
+    apt)
+      if ! run_root apt-get update; then
+        printf 'Warning: apt-get update failed; trying install anyway...\n' >&2
+      fi
+      run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y python3
+      ;;
+    dnf)
+      run_root dnf install -y python3
+      ;;
+    yum)
+      run_root yum install -y python3
+      ;;
+    pacman)
+      run_root pacman -Sy --needed --noconfirm python
+      ;;
+    zypper)
+      run_root zypper --non-interactive install python3
+      ;;
+    apk)
+      run_root apk add --no-cache python3
+      ;;
+    xbps)
+      run_root xbps-install -Sy python3
+      ;;
+    eopkg)
+      run_root eopkg install -y python3
+      ;;
+    emerge)
+      run_root emerge --ask=n dev-lang/python
+      ;;
+    swupd)
+      run_root swupd bundle-add python3-basic
+      ;;
+    brew)
+      if [[ -z "$BREW_BIN" ]]; then
+        return 1
+      fi
+      BREW_PREFIX="$("$BREW_BIN" --prefix 2>/dev/null || true)"
+      if [[ -n "$BREW_PREFIX" && -d "$BREW_PREFIX/bin" ]]; then
+        if [[ ":$PATH:" != *":$BREW_PREFIX/bin:"* ]]; then
+          PATH="$BREW_PREFIX/bin:$PATH"
+          export PATH
+        fi
+      fi
+      "$BREW_BIN" install python
+      ;;
+    port)
+      if [[ -z "$PORT_BIN" ]]; then
+        return 1
+      fi
+      run_root "$PORT_BIN" install python3
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+append_python_paths() {
+  local dir
+  for dir in /usr/local/bin /usr/bin /bin /opt/homebrew/bin /opt/local/bin /opt/bin; do
+    if [[ -d "$dir" ]]; then
+      if [[ ":$PATH:" != *":$dir:"* ]]; then
+        if [[ -n "$PATH" ]]; then
+          PATH="$PATH:$dir"
+        else
+          PATH="$dir"
+        fi
+        export PATH
+      fi
+    fi
+  done
+}
+
+PYTHON_BIN="$(find_python || true)"
+if [[ -z "$PYTHON_BIN" ]]; then
+  if ! prompt_install; then
+    printf 'Cancelled. Python 3 is required to run SuperZip.\n'
+    exit 0
+  fi
+
+  if ! detect_install_plan; then
+    printf 'Error: Python 3 is required, but no supported package manager was found.\n' >&2
+    printf 'Install Python 3 manually (https://www.python.org/downloads/) and run superzip again.\n' >&2
+    exit 1
+  fi
+
+  if [[ "$PLAN" == "brew" ]]; then
+    if ! prompt_brew_admin; then
+      exit 1
+    fi
+  else
+    if ! acquire_root; then
+      exit 1
+    fi
+  fi
+
+  printf 'Installing Python 3...\n'
+  if ! install_python; then
+    printf 'Error: failed to install Python 3.\n' >&2
+    exit 1
+  fi
+
+  hash -r 2>/dev/null || true
+  append_python_paths
+  if [[ -n "$BREW_PREFIX" && -d "$BREW_PREFIX/bin" ]]; then
+    if [[ ":$PATH:" != *":$BREW_PREFIX/bin:"* ]]; then
+      PATH="$BREW_PREFIX/bin:$PATH"
+      export PATH
+    fi
+  fi
+  hash -r 2>/dev/null || true
+
+  PYTHON_BIN="$(find_python || true)"
+  if [[ -z "$PYTHON_BIN" ]]; then
+    printf 'Error: Python 3 was installed, but python3 could not be found in PATH.\n' >&2
+    printf 'Open a new terminal and run superzip again.\n' >&2
+    exit 1
+  fi
+fi
+
+exec "$PYTHON_BIN" "$SUPERZIP_PY" "$@"

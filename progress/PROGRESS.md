@@ -1099,3 +1099,192 @@ SUPERZIP_NO_ZSTD/NO_MP paths). Then README v1.6.0 + cleanup.
   with optional bz2 / Python-3.14 `compression.zstd`), `superzip` launcher,
   `README.md` (v1.6.0), this log. All pre-existing features intact; SZP1
   header v1 + index v1/v2 backward-readable.
+
+---
+
+## 2026-12-16 — Step 28: Baseline analysis & Series-C benchmark setup
+
+### Context & Requirements Reviewed
+- Read `Extra/fix.txt`, `Extra/bugs.txt`, `Extra/new.txt`, `Extra/superzip.txt`.
+- Confirmed `Backup/` must never be touched; all work stays inside `/mnt/shared/All-Projects/Github_Projects/SuperZip/`.
+- Created `Faster_and_high_compression/` with `_bench/` scratch workspace.
+- Inspected `Big_files/Series-C`: 6.9 GiB, 76,664 files (`.h` 31,052 / 308.7 MiB, `.tbd` 8,300 / 468.4 MiB, `(noext)` 4,652 / 1,978.4 MiB, `.zip` 20 / 1,072.2 MiB, `.ipa` 11 / 549.6 MiB, `.bin` 80 / 587.3 MiB, `.a` 143 / 309.2 MiB, `.dll`/`.so` 327.1 MiB, `.html`/`.py`/`.xml`/`.png`/etc.).
+- Verified `_scan_input` includes hidden files/folders starting with `.` or `_` (no filtering).
+- Python 3.14.10 on 16-core Linux (with `compression.zstd`, `lzma`, `bz2`, `zlib` stdlib); all features must remain pure stdlib cross-platform.
+
+### Current Action
+- Running baseline A/B compression benchmark on `Big_files/Series-C` comparing `Faster_but_little_high_compression` (v1.5.0) vs `Slower_but_little_bit_more_high_compression` (v1.6.0), including per-codec chunk breakdown.
+
+---
+
+## 2026-12-16 — Step 29: Baseline A/B results & bottleneck profiling on Series-C
+
+### Baseline A/B Results on `Big_files/Series-C` (6.63 GiB, 76,664 files)
+- `v1.5` (`Faster_but_little_high_compression`): **54.36s**, **3,130.81 MiB** (2.17x; STORE 2,349.10 MiB, LZMA 2,727.86 -> 780.32 MiB).
+- `v1.6` (`Slower_but_little_bit_more_high_compression`): **61.19s**, **3,089.69 MiB** (2.20x; STORE 2,197.20 MiB, LZMA 2,443.53 -> 541.61 MiB, BZ2 55.16 -> 4.97 MiB, ZSTD 365.07 -> 331.30 MiB, ZLIB 16.00 -> 13.29 MiB).
+
+### Key Findings from Profiling & Data Analysis
+1. **Sequential I/O + IPC bottleneck**: Single-threaded file open/read/blake2b across 76,664 files takes **13.32s** alone, plus >5 GiB pickled over multiprocessing pipes; `os.scandir` tree scan is only **0.37s**.
+2. **Exact file deduplication**: 17,472 duplicate files = **1,709.71 MiB** already saved, but directory-order solid packing mixes `.png`, `.h`, `.tbd`, `.xml`, `.so` inside 16 MiB chunks, hurting both ratio and speed.
+3. **Grouped `.tbd` benchmark (16 MiB)**: `zstd-9` compresses to **7.02%** in **0.07s**, `zstd-15` to **6.86%** in **0.40s**, `lzma-bt4` to **5.80%** in **3.39s**.
+4. **2.2 GiB STORE wall**: Over ~2 GiB of `STORE` comes from DEFLATE-compressed `.zip`/`.ipa`/`.jar`/LFS zip archives (`Helping_Folder.zip` 830 MiB, `48a2...` 493 MiB, `.ipa`s ~492 MiB). Sample testing showed 100/100 in `whatspp.ipa` and 200/200 in `Helping_Folder.zip`, `48a2...`, `messenger.ipa` reconstruct bit-for-bit identically via `zlib` level 6.
+5. **Python 3.14 ZSTD native features**: `compression.zstd.CompressionParameter` exposes `nb_workers`, `enable_long_distance_matching`, and `window_log`!
+
+### Next
+Finish measuring ZIP DEFLATE unpacking + `zstd-13` LDM gain, measure baseline extraction speed, and design the `Faster_and_high_compression` architecture.
+
+---
+
+## 2026-12-16 — Step 30: Zero-IPC prototype & ZIP cross-duplication discovery
+
+### Prototype 1 Results (`test_proto.py` on `Series-C`, no ZIP unpacking yet)
+- **Total time**: **41.30s** (down from 54.36s v1.5 / 61.19s v1.6) — scan 0.74s, parallel dedupe hash 2.03s, compress 38.43s.
+- **Total compressed payload**: **3,107.2 MiB** (`STORE`: 2,303.5 MiB, `LZMA`: 2,187.4 -> 339.2 MiB, `ZSTD`: 586.1 -> 464.6 MiB). Compressible payload dropped from 891.2 MiB (v1.6) to **803.8 MiB (-9.8%)** via extension/type/basename solid grouping alone.
+- **Extraction baseline**: `v1.6` extracts `Series-C` in **22.93s**.
+
+### Major Compression Discovery in `Series-C`
+- Checked contents of `Helping_Folder.zip` (830.25 MiB) and `VNC_For_Android/.git/lfs/objects/48a2...` (493.30 MiB) against unpacked files already on disk:
+  - `48a2...`: **35,845 / 35,847 entries (890.9 / 890.9 MiB raw, 100.0%)** already exist on disk!
+  - `Helping_Folder.zip`: **6,514 / 6,654 entries (586.0 / 1,164.5 MiB raw)** already exist on disk, plus internal 3x duplicates of 48 MiB `big.bin` and duplicate `.dll`/`.exe`/`.msi`.
+  - All entries tested in both archives + `.ipa`s matched `zlib.compressobj(6, DEFLATED, -15)` bit-for-bit.
+
+### Next
+Benchmark Prototype 2 combining parallel lossless ZIP DEFLATE pre-filtering, LPT scheduling (`chunksize=1`), and tuned ZSTD/LZMA2+BCJ thresholds on `Series-C`.
+
+---
+
+## 2026-12-16 — Step 31: Prototypes 3 & 4 — 45% smaller AND faster than v1.5/v1.6
+
+### Results on `Big_files/Series-C` (6.63 GiB, 76,664 files)
+- `test_proto3.py`: **74.85s**, **1,668.8 MiB** (uncapped ZIP probe + unsplit `zip_direct` tail latency).
+- `test_proto4.py`: **49.70s**, **1,698.0 MiB** (faster than both `v1.5` 54.36s / 3,130.8 MiB and `v1.6` 61.19s / 3,089.7 MiB, and **45% smaller**!).
+  - `scan`: 0.83s, `hash`: 2.01s, `zip_unpack`: 7.86s, `comp`: 38.56s.
+  - Note: Prototype 4 did not yet include ZIP skeleton streams (`big.bin` etc. untransformed entries), which must be accounted for in full archiver integration.
+- Pareto benchmark (`4 MiB` chunks on `.h`, `.so/.dll`, `.xml/.html`): `zstd-11` is 2.4x–4.2x faster than `zstd-13`/`zstd-15` within ~1% size; `lzma-bt4-32` is 3x faster than `bt4-128` within ~1.2% size.
+
+### Next
+Inspect CPU topology + slowest jobs in Prototype 4 to cut `comp` from 38.56s toward ~15-20s while keeping total archive size near ~1.7-1.9 GiB (including ZIP skeletons), then build the full cross-platform `Faster_and_high_compression/superzip.py`.
+
+---
+
+## 2026-12-16 — Step 32: New session on `Faster_and_high_compression` (v2)
+
+### Context
+- Earlier Series-C prototypes (Steps 30-31) and the corpus are gone (`Big_files/` empty;
+  `Faster_and_high_compression/_bench` absent). This session restarted benchmarking on a
+  reproducible 999 MiB mixed corpus in `_work/testdata/mixed` (copies of Python 3.14 lib,
+  /usr/share/doc, /usr/share/omarchy, /usr/share/fonts; 21,748 files).
+- Baseline re-measured: v1.5 = 486.82 MiB / 12.90 s (extract 3.00 s);
+  v1.6 = 469.07 MiB / 17.20 s (extract 3.38 s). v1.6 gain is mostly 16 MiB chunks on fonts;
+  its chunk sizing picks 16 MiB at 1 GiB (target workers*6=96 -> pow2 16 MiB).
+- Chunk-size sweep on mixed corpus (v1.6 code, forced size):
+  4 MiB = 478.8 MiB/14.18 s; 8 MiB = 474.6 MiB/15.34 s; 16 MiB = 469.07 MiB/17.20 s.
+- Microbenchmarks: LZMA BT4 nl128 ~6.3-8 MB/s; nl64/d32 saves 8-13% at +0.02-0.35% size;
+  zstd-19 ~2% worse at similar speed; bz2 3-4x faster but 25%+ worse; delta/BCJ no general win.
+- Block-dedupe scan: only 2.07% duplicate content at 16 KiB (mostly whole duplicate files
+  already caught by solid-file dedupe), so not the lever.
+- Decision: keep 16 MiB LZMA dict for ratio, recover wall time from (a) ThreadPool instead of
+  ProcessPool (no 1.5 GiB IPC), (b) 16 workers, (c) nl64 gated by sample, (d) parallel
+  file read/hash to remove serial main-thread cost, (e) trim sample race. Target:
+  <469 MiB and <12.9 s on the mixed corpus.
+
+### Current
+- Copied v1.6.0 source + launcher into `Faster_and_high_compression/` as the working baseline.
+- Next experiments: thread-pool variant at 16 MiB, phase timing of read/hash/assemble, then
+  integrate the winning pieces and run the full regression suite.
+
+### Step 32a — measurements, dead ends, and the real tradeoff
+- ThreadPool alone: 469.07 MB / 17.04 s (vs 17.20 s process). Extraction got slower by
+  switching all pools; final v2 will keep processes for extraction.
+- Forced nl64: 469.41 MB / 16.89 s; fast lc4/pb0/d32/check-none: 469.36 MB / 16.61 s.
+  v1.6's sample gate already picks nl64 for most chunks, so settings are near their limit.
+- Worker accounting (16 MB, mixed): scan 0.07 s, read+submit 10.57 s, drain 5.91 s,
+  worker busy 217 s, LZMA 755 MB at 3.48 MB/s/core, store 251.7 MB ~free.
+  v1.5 (2 MB, ThreadPool): 486.8 MB / 12.32 s, worker busy 178 s, LZMA 763 MB at
+  4.31 MB/s/core. Both hit the ~50 MB/s aggregate memory ceiling; v1.6's 16 MB dict is
+  ~24% slower per byte. That is exactly why it is 4 s slower at -18 MB.
+- LZMA chunk curve (all-LZMA, 15 threads): fonts 2 MB 6.7 s/132.7 MB, 8 MB 8.6/123.8,
+  16 MB 9.8/119.2, 24 MB 11.4/116.8, 32 MB 12.9/115.6; docs 16 MB is optimal
+  (4.5 s/37.1 MB); pysrc 8 MB (3.4 s/29.0 MB); >16 workers does not scale (16 = 37 MB/s
+  with 16 MB font chunks, 24/32 = no gain).
+- zstd-19/LDM-27 on fonts: 129.5–119.5 MB at 10.4–17.9 s, never beats LZMA16 at 9.4 s.
+  zstd-22 LDM 32 MB: 121.9 MB/15.8 s. No win.
+- Dedupe: 18.70 MB exact duplicate files, all <16 MiB, already caught by solid-file
+  dedupe; only 3 MB of aligned block duplicates elsewhere. Large fonts have 0% exact
+  4 KiB-window overlap, so CDC/delta would not recover the fuzzy long-range matches.
+- Corpus: 197 MB mp4 + 54 MB webp are stored (~252 MB, ~0.1 s); 230 MB ttf + 122 MB ttc
+  fonts and 190 MB html dominate LZMA time; 55 MB pyc, 32 MB jpg.
+- Conclusion: <469 MB requires ~16 MB LZMA dictionaries and therefore ~+4 s over v1.5 on
+  this corpus; <12.9 s at <469 MB is not physically reachable with stdlib codecs.
+  Best practical target: ~466–470 MB at ~14–15 s, i.e. Pareto-better than v1.6 and
+  -17..-20 MB vs v1.5, with the tradeoff documented honestly.
+
+### Next
+Implement per-extension hybrid chunking (16 MiB streams for fonts/html, 2 MiB for the
+rest) on the thread-based v1.6 core, measure, then keep the best ratio/time point and
+finish the full feature/regression suite.
+
+### Step 32b — LPT scheduling + per-class wide streams (real v2 design)
+- Settings sweep (15 threads, 353.7 MB fonts / 37 MB doc sample): fonts nl64/d32 10.91 s vs
+  nl128 11.62 s (+0.23 MB on fonts); html nl64 3.69 s vs 4.43 s (+0.58 MB on 37 MB sample);
+  BT3/HC4/MODE_FAST worse. lc4pb0 no gain. Font chunk curve confirms cs24/dict24 115.47 MB,
+  cs28/dict28 113.38, cs32/dict32 111.97 (microbench).
+- Per-class chunking v2class (fonts 24 / html 16 / narrow 2 MiB, full race):
+  468.14 MB / 16.09 s. Instrumented breakdown: font solid 32 MiB 107.7 s work,
+  font direct 31 s, html solid 16 MiB 38.1 s (189.5 MB -> 10.0 MB!), narrow solid 36.2 s,
+  store ~2 s; total work ~216-228 s.
+- Root cause of lost wall time found by completion timeline: font 32 MiB chunks take
+  13-16 s wall each under contention; narrow/HTML work finishes at 13-14 s and font chunks
+  queued behind 30+ narrow direct chunks finish at 16.6 s (drain 4.28 s). LPT fix: classify
+  records into wide direct (largest first: font direct files), wide solid (fonts then HTML),
+  narrow direct (largest first), narrow solid; submit in that order. `_compress_one` takes a
+  `fast` hint for wide chunks: skip bz2/zlib/zstd sample races and go straight to nl64 LZMA2.
+- Results with LPT (16 workers, bench compress_s includes ~0.6 s harness overhead):
+  f24/n2 468.14/14.77; f24/n3 467.87/15.09; f26/n3 466.17/15.01; f26/n4 465.65/15.28;
+  f27/n3 465.61/15.38; f28/n3 469.25/15.37 (anomaly: 30 MB TTC split at 28 vs whole at 32);
+  f32/n3 463.63/16.85 (extract 4.26); f32/n4 462.71/18.06.
+  Adding fast hint: f24/n3 468.27/14.46, f32/n3 463.63/16.85, f26/n3 466.17/15.01,
+  f26/n4 465.65/15.28. Worker sweep 10/12/14/16: 16 best on all (14.46/15.01/16.85).
+- CPU: Ryzen 7 7700, 8 physical cores x 2 SMT = 16 logical. Dict memory ~5x dict per worker.
+- Chosen v2.0.0: per-class chunking fonts min(26 MiB, dict_cap)/dict 26, text 16 MiB,
+  base 4 MiB; LPT order; fast nl64 path for wide chunks; ThreadPool compression (no IPC),
+  ProcessPool extraction; DICT_BUDGET 416 MiB (26 MiB x 16). Integrated into
+  `Faster_and_high_compression/superzip.py`, version 2.0.0, dead `_choose_chunk_size`
+  removed, run_solid reads limit+1, header chunk = font_chunk.
+- Tradeoff unchanged: <469.07 MB costs big dictionaries and SMT-limited throughput;
+  v2 strictly beats v1.6 on both axes (≈465.7 MB / 15.28 s vs 469.07 / 17.20) and is
+  ≈21 MB smaller than v1.5 (486.82 / 12.90). Next: stability re-measure, full feature and
+  cycle regression suite, README/PROGRESS update, cleanup.
+
+### Step 33 — integration verification, regression suite, documentation
+- Final code integrated into `Faster_and_high_compression/superzip.py` as v2.0.0
+  (base chunk 4 MiB; fonts min(26 MiB, dict_cap); HTML min(16 MiB, dict_cap);
+  DICT_BUDGET 416 MiB -> 26 MiB/worker at 16 workers; LPT order; wide fast
+  nl64 path; ThreadPool compression / ProcessPool extraction; dead
+  `_choose_chunk_size` removed). Integrated build measured 465.65 MB /
+  15.56–15.60 s, A/B against prototype under ambient load tracked it
+  (15.73 vs 16.01 s), 465,646,780 bytes.
+- Wrote `_work/tests/run_regression.py` and ran all suites — ALL PASSED:
+  * corpus: 999 MiB / 21,748-file encrypted roundtrip byte- and
+    metadata-identical (contents/mode/mtime/type/symlinks); v1.6.0 extracted the
+    v2 archive identically; missing/wrong password rejected.
+  * features: plain + password roundtrips, live progress lines, separate
+    multi-input archives, multi-archive unzip mixed protected/unprotected,
+    explicit and interactive combine, -rm on compress/extract (top-level
+    symlink unlinked, target intact), single file, top-level symlink
+    dereference (same as v1.5/v1.6), duplicate-chunk dedupe, empty folder,
+    SUPERZIP_NO_ZSTD/NO_MP/WORKERS=1 variants.
+  * wide paths: 27 MiB font + 17 MiB HTML + 9 MiB binary direct/solid paths.
+  * security: chunk tamper, footer tag tamper, truncation, rewritten-index
+    path traversal (../, absolute, nested), oversized chunk declaration,
+    extraction through existing symlink — all rejected.
+  * compat: v1.5 and v1.6 plain + encrypted archives extracted correctly by v2.
+  * cycles: 1,000 plain in-process zip/unzip cycles (54.8 s) + 30 encrypted
+    cycles (3.1 s) on hidden/underscore/symlink/random/metadata fixture.
+  * Test-harness fixes only: plain archive name is in2.superzip; top-level
+    symlink is dereferenced when archiving (confirmed identical in v1.5/v1.6).
+- Added `Faster_and_high_compression/README.md` (adapted from v1.6): v2 chunking,
+  LPT, fast path, memory bounds, benchmark table, honest Pareto note, test summary,
+  version 2.0.0.
+- Cleaned temp outputs/prototypes; kept `_work/testdata/mixed`, bench harness and
+  regression script for reproducibility.

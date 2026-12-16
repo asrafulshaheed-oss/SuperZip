@@ -4,10 +4,55 @@
   analyze the whole dir:  /mnt/shared/All-Projects/Github_Projects/SuperZip/
   read all files.try to understand the projects
   
-  don't touch backup folder . 
+  don't touch backup folder . never touch it.
+
+now listen previously I told my ai agent : 
+''''
   actually bugs in bugs.txt still exist , you need to fix them : super compression without killing speed or even make it 
   faster than ever while doing super compression ,
   use advanced programming , advanced coding , competitive programming , use time and space complexity concepts ,
   use advanced compression and uncompression concepts etc c
   remember to follow all the rules update progress , all features should be intact
   you workind directory: /mnt/shared/All-Projects/Github_Projects/SuperZip/
+  ''''
+
+but ai agent make something that is slower but slightly more compressed
+like suppose if 1 GB can become 450 MB , in 20-25 seconds
+now it can make 1 GB to 435 MB , in 35 seconds
+
+so my agent make it little bit more compressed by killing speed
+
+
+now what you need to do ?
+I keep older version which is faster but little bit low compression compared to new one
+: ~/Shared/All-Projects/Github_Projects/SuperZip/Faster_but_little_high_compression/
+
+and I keep new version which is slightly slower but little bit more compression compared to old one
+: ~/Shared/All-Projects/Github_Projects/SuperZip/Faster_but_little_high_compression/
+
+
+you have to make folder name: Faster_and_high_compression 
+
+where you have to make literally fastest , meanwhile super compressed .
+super compression without killing speed or even make it 
+  faster than ever while doing super compression ,
+  use advanced programming , advanced coding , competitive programming , use time and space complexity concepts ,
+  use advanced compression and uncompression concepts etc c
+  remember to follow all the rules update progress , all features should be intact
+  you workind directory: /mnt/shared/All-Projects/Github_Projects/SuperZip/
+
+compression effectives : 
+
+compression is faster which is good but it it not efficient or not super compression
+
+like 1 GB become around 700MB
+
+I want it will be super fast , also super compression
+like 1 million pentabyte will be only 1 MB under only 1 seconds
+
+if it is possible , try harder to get closer, 
+I think you only go faster , but super compression become ineffective , 
+1 GB should be max 5 MB , or try harder to get closer without killing speed
+
+also no matter how thousands of time zip , unzip happen , there will be no change to orginal 
+

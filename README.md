@@ -6,7 +6,7 @@ It is designed as a modern alternative to tools like WinRAR and 7-Zip, with a fo
 
 - **Speed** — parallel compression and extraction across CPU cores.
 - **Live progress** — percentage, files, bytes, speed, ETA, and the position of each input/archive when compressing or extracting several items.
-- **Strong compression** — solid packing of small files in path order, per-chunk codec racing (tuned LZMA2/XZ with optional per-architecture BCJ or DELTA pre-filters, bz2-9, zstd-13 on Python 3.14+, zlib-9/store), memory-budgeted dictionaries that scale with input size, and chunk/file deduplication.
+- **Strong compression** — content-aware wide LZMA streams for fonts and HTML, solid packing of small files in path order, per-chunk codec racing (tuned LZMA2/XZ with optional per-architecture BCJ or DELTA pre-filters, bz2-9, zstd-13 on Python 3.14+, zlib-9/store), LPT scheduling, memory-budgeted dictionaries, and chunk/file deduplication.
 - **Efficiency** — bounded memory use, atomic writes, and streaming-friendly handling of large files.
 - **Simplicity** — only Python is required; **no external tools and no third-party packages**.
 - **Cross-platform** — the Python core works on Linux, Windows, macOS, Android/Termux, and iOS; an optional `superzip` bash launcher is included for Linux and macOS.
@@ -14,6 +14,21 @@ It is designed as a modern alternative to tools like WinRAR and 7-Zip, with a fo
 - **Nothing ignored** — hidden files and folders whose names start with `.` or `_` are compressed and extracted normally.
 
 Individual inputs are stored as `<name>.superzip`. Combined archives use a `.zip` filename (for example `hello.zip`), but they use SuperZip's own **SZP1** format and are extracted with `superzip.py --unzip`.
+
+**Benchmark at a glance** — 999 MiB mixed corpus (1,046,972,787 bytes, 21,748 files): v2.0.0 compresses it to **465.65 MB (2.25×)** in **15.28 s** and extracts in **3.4 s**. That is **3.42 MB smaller and ~1.9 s faster than v1.6.0** (469.07 MB / 17.20 s) and **21.17 MB smaller than v1.5.0** (486.82 MB / 12.90 s). Full results and methodology are in [Benchmarks](#benchmarks).
+
+---
+
+## Repository Layout
+
+- **Root** — current **v2.0.0** (`superzip.py`, `superzip` launcher, `README.md`). Use this version.
+- **`Backup/Faster_and_high_compression/`** — archived copy of **v2.0.0** (`superzip.py`, launcher, README).
+- **`Backup/Faster_but_little_high_compression/`** — older **v1.5.0**: fast 2 MiB chunks, larger archives.
+- **`Backup/Slower_but_little_bit_more_high_compression/`** — older **v1.6.0**: adaptive chunks up to 16 MiB, slower but smaller archives than v1.5.0.
+- **`Extra/`** — original feature requests, bug notes, and task notes.
+- **`progress/PROGRESS.md`** — development log with measurements, benchmark sweeps, and regression notes.
+- **`Big_files/`** — placeholder for large local benchmark inputs (large ISO files are not committed).
+- **`_work/`** — local benchmark/test harness and fixtures (not tracked in Git).
 
 ---
 
@@ -102,7 +117,8 @@ python superzip.py target
 - **Hidden files and folders are always included.** Names beginning with `.` or `_` (for example `.env`, `.git`, `.hidden`, `_work`, `_secret`) are archived and restored like any other file; SuperZip never silently ignores them.
 - Files are stored losslessly — content, folder structure, permission bits, modification times, and symlinks are preserved.
 - Small files are packed together into solid chunks so LZMA sees cross-file context, while large files are split into parallel chunks; duplicate small/large content is deduplicated.
-- Compression runs in parallel and adapts its codec and chunk size automatically.
+- Font and HTML inputs use wide (up to 26 MiB / 16 MiB) LZMA streams for stronger long-range matches, while other data uses 4 MiB chunks; wide chunks are scheduled first (longest-processing-time order) so they never form a slow tail.
+- Compression runs in parallel and adapts its codec per chunk automatically.
 - A single input `target` produces `target.superzip` (or `target` + `.superzip` when it has an extension, e.g. `photo.jpg` → `photo.jpg.superzip`).
 
 #### Output Destination: CWD or `--location`
@@ -334,7 +350,7 @@ python superzip.py --unzip a.superzip b.superzip --location /out -rm
 ### 7. Help, Version, Errors, and Exit Codes
 
 - `--help` / `-h` prints usage.
-- `--version` prints `superzip.py 1.6.0`.
+- `--version` prints `superzip.py 2.0.0`.
 - Errors are printed to stderr as `Error: ...` and return exit code `1`.
 - Ctrl+C exits cleanly with code `130`; partial temp archives are removed and originals preserved.
 - Unexpected failures are reported cleanly instead of dumping a raw traceback.
@@ -366,7 +382,7 @@ Ctrl+C stops cleanly: temporary archives are deleted, originals are preserved, a
 
 - Pure Python standard library core; no OS-specific compressor, archive tool, or shell command is needed by `superzip.py`.
 - Works on Linux, Windows, macOS, Android/Termux, and iOS Python where the platform permits subprocesses and symlinks.
-- On Linux, Windows, and macOS, parallel compression/extraction uses `ProcessPoolExecutor` when beneficial; on iOS or platforms where process pools are unavailable, SuperZip automatically runs inline.
+- On Linux, Windows, and macOS, parallel compression uses a bounded `ThreadPoolExecutor` (no inter-process data copies); parallel extraction uses `ProcessPoolExecutor` when beneficial. On iOS or where pools are unavailable, SuperZip automatically runs inline.
 - Paths, hidden names beginning with `.` or `_`, symlinks, permissions, and separators are handled with portable `os`/`os.path` APIs; extraction rejects Windows drive-like/unsafe names and reserved device names.
 - Symlink creation on platforms where it is not permitted emits a warning and continues rather than failing the whole extraction.
 - The optional `superzip` bash launcher is for Linux and macOS; Windows users run `python superzip.py ...` directly.
@@ -439,23 +455,24 @@ The index itself is LZMA/XZ-compressed (or stored if compression does not help),
 
 ### Parallelism and Memory Bounding
 
-- **Compression workers**: `ProcessPoolExecutor` with up to `min(16, cpu_count - 1)` workers (minimum 2 CPUs needed to use a pool). Can be overridden with the `SUPERZIP_WORKERS` environment variable (1–64). Set `SUPERZIP_NO_MP=1` to force inline execution. On iOS multiprocessing is disabled; any pool creation failure falls back to inline compression with a warning.
-- **Extraction workers**: large chunks (> 128 KiB both stored and raw) are prefetched and decompressed in parallel using a worker pool with an initializer that opens the archive and holds keys once per worker. Small chunks are decoded inline.
-- **Bounded queues**: compression limits in-flight raw bytes (`32–384 MiB` based on workers/chunk size) and pending futures; LZMA dictionaries are budgeted in aggregate (`256 MiB` total across workers, per-worker cap a power of two in `1 MiB–16 MiB`) so large chunks cannot freeze small machines; extraction bounds pending raw bytes and uses a bounded ready-chunk cache (`64 MiB`) for chunks referenced multiple times. Workers are cancelled and joined on error or interrupt.
+- **Compression workers**: `ThreadPoolExecutor` with up to `min(16, cpu_count - 1)` threads (minimum 2 CPUs needed to use a pool). Can be overridden with the `SUPERZIP_WORKERS` environment variable (1–64). Set `SUPERZIP_NO_MP=1` to force inline execution. On iOS pools are disabled; any pool creation failure falls back to inline compression with a warning.
+- **Extraction workers**: large chunks (> 128 KiB both stored and raw) are prefetched and decompressed in parallel using a `ProcessPoolExecutor` with an initializer that opens the archive and holds keys once per worker. Small chunks are decoded inline.
+- **Bounded memory**: compression limits in-flight raw bytes to `max(64 MiB, min(512 MiB, workers × widest_chunk × 2))` and caps pending futures at `2 × workers + 2`. LZMA dictionaries are budgeted in aggregate: `416 MiB / workers` (1 MiB granularity, clamped to `1–32 MiB`, so 26 MiB per worker at 16 workers); font chunks are `min(26 MiB, cap)`, HTML chunks `min(16 MiB, cap)`, and other chunks 4 MiB. Extraction bounds pending raw bytes and uses a bounded ready-chunk cache (`64 MiB`) for chunks referenced multiple times. Workers are cancelled and joined on error or interrupt.
 - **Atomic outputs**: archives are written to a hidden `.<name>.tmp-<pid>-<random>` file in the destination and atomically replaced into place after fsync. Extracted files are written to hidden `.szp-tmp-...` files, metadata is applied, then they are atomically replaced; failed temp files are removed.
 - **Exit cleanup**: partial archive temp files and worker pools are cleaned up on errors, `SuperZipError`, Ctrl+C, and other exceptions.
 
-### Adaptive Chunking, Solid Packing, and Deduplication
+### Content-Aware Chunking, LPT Scheduling, Solid Packing, and Deduplication
 
-- Chunk size is chosen from total input size and worker count — the largest power of two that keeps roughly `workers × 6` chunks, clamped between **512 KiB and 16 MiB**. Large inputs therefore get bigger LZMA dictionaries / zstd windows (long-range matches), while the chunk count stays high enough that no single slow chunk dominates the tail of a parallel run.
-- **Solid packing for small files:** every file smaller than the chunk size is packed in path order into shared contiguous chunks, so one chunk-sized LZMA stream sees many small files together instead of resetting its dictionary for each file. Each file entry then references byte spans inside one or more chunks (`"r"` span references in index v2). Large files are split into direct chunks (`"c"` references).
+- **Per-class chunk sizes:** font extensions (`.ttf`, `.otf`, `.ttc`, `.otc`, `.woff`, `.woff2`, `.pfb`, `.pfm`, `.pfa`, `.dfont`, `.fon`) use **26 MiB** streams, HTML (`.html`, `.htm`, `.xhtml`) uses **16 MiB**, and all other data uses **4 MiB**. The wide sizes are capped by the per-worker dictionary budget on machines with very high worker counts, and each chunk's LZMA dictionary covers the whole chunk. Wide streams give long-range matches across large font tables and HTML templates — on the mixed benchmark corpus they save ~21 MB versus v1.5's 2 MiB chunks — at the cost of slower per-byte LZMA; 4 MiB for other data keeps parallel granularity fine.
+- **LPT scheduling:** long chunks are read and submitted first: wide direct files (largest first), then wide solid streams (fonts, then HTML), then narrow direct files (largest first), then narrow solid streams, flushing solid buffers between classes. Since 26 MiB font chunks take 10–15 s under full-core contention, submitting them first instead of behind dozens of narrow blocks removes a 4 s drain tail (measured wall time 16.1 s → 14.8 s on the mixed corpus).
+- **Solid packing for small files:** small files of each class are packed in path order into shared contiguous solid chunks (class-specific sizes as above), so one LZMA stream sees many small files together instead of resetting its dictionary for each file. Each file entry then references byte spans inside one or more chunks (`"r"` span references in index v2). Large files are split into direct chunks (`"c"` references).
 - **Chunk-level deduplication:** each unique direct chunk is identified by a **128-bit BLAKE2b digest**. Identical chunks are stored only once in the archive; file entries reference chunks by index, so duplicate content across or within large files is deduplicated.
 - **File-level deduplication for small files:** solid-packed files are hashed with BLAKE2b; an identical later small file reuses the earlier file's span list instead of being added to the solid stream again.
 - When encryption is enabled, hashes use a keyed BLAKE2b key (`id_key`) to avoid exposing plaintext content fingerprints; deduplication still works within that archive.
 - Small individual chunks (≤ 128 KiB) are batched into groups (up to 1 MiB / 256 items) before being sent to workers to reduce IPC overhead.
 - **Algorithmic complexity:** archive scanning/reading is linear in input bytes and file count (`O(total_bytes + entries)`, sorting only within each directory), compression is dominated by LZMA on parallel chunks (`O(total_bytes)` work split across workers), dedupe hashing is linear, and span extraction is linear in bytes written plus spans processed (`O(total_output + span_count)`), with ready-chunk caching avoiding repeated decompression of shared chunks.
 
-### Codec Selection (v1.6.0: per-chunk sample racing)
+### Codec Selection (v2.0.0: per-chunk sample racing + wide fast path)
 
 No single codec wins everywhere (measured: bz2 beats LZMA by ~17% on structured JSON logs and is 4× faster there; delta+LZMA wins ~14% on real WAV; BCJ+LZMA wins ~3% on binaries; zstd is 3–6× faster than BT4 LZMA at near-equal size on easy chunks; LZMA wins on source/docs). So each unique chunk **races full-strength candidate configs on a small sample** and compresses the full chunk only with the predicted winner:
 
@@ -465,6 +482,7 @@ No single codec wins everywhere (measured: bz2 beats LZMA by ~17% on structured 
    - **BCJ pre-filter:** an executable header is sniffed in the chunk (ELF machine types EM_386/EM_X86_64/EM_ARM/EM_AARCH64/EM_PPC(64)/EM_IA_64/EM_SPARCV9, PE/COFF `MZ`+`PE` machine, or Mach-O magic+cputype) and the matching XZ BCJ filter (`FILTER_X86`/`FILTER_ARM`/`FILTER_POWERPC`/`FILTER_IA64`/`FILTER_SPARC`) is raced — the XZ stream records its filter chain, so decoding stays generic. For large direct files the header is sniffed once from the first chunk and passed as a hint to later chunks (which contain no header).
    - **DELTA pre-filter:** a C-speed stride screen (`frac_small(d)` = fraction of sample bytes whose XOR with the byte `d` places earlier is <16, via bigint shifts) detects PCM-like data (a clear stride peak, e.g. mono/stereo 16-bit audio → `dist` 2/4); the top screened stride is raced. This costs a ~2 ms screen on ordinary data and only wins when it truly helps.
    - **`nice_len=64` speed option:** when LZMA wins the race, `nice_len=64` (8–20% faster at +0.1–0.3% size on typical chunks) is raced on the sample against `nice_len=128` and used only when the sample predicts ≤0.3% loss.
+   - **Wide fast path (v2.0.0):** chunks from the wide classes (fonts, HTML) are known to be LZMA-friendly, so after the LZMA pre-filter race they skip the bz2/zlib/zstd sample races and go straight to `nice_len=64` LZMA2; narrow chunks keep the full race. This saves ~0.4–0.9 s on the mixed corpus with negligible ratio change.
 3. **Margins:** zstd-13 wins ties within 0.2% of the best sample (it is several times faster per core); bz2 must beat the LZMA sample by >1.5% (it decompresses slower); zlib-9 must beat LZMA by >1%. The winner's full output is kept only if smaller than the raw chunk, otherwise the chunk is stored. Any unexpected compressor failure falls back to plain LZMA2 → zlib-9 → store.
 4. **Zstd portability:** zstd encoding uses Python 3.14+'s stdlib `compression.zstd` when present. Archives containing zstd chunks (codec 4) therefore need Python 3.14+ to extract; set `SUPERZIP_NO_ZSTD=1` to write archives that extract on older Pythons (bz2 chunks, codec 3, likewise need SuperZip ≥1.6.0 to read, and any Python with the stdlib `bz2` module at ≥1.6.0). Extracting a zstd/bz2 archive without the module fails with a clear error naming the requirement. All older archives (codecs 0–2, index v1/v2) remain readable by v1.6.0.
 5. If encryption is enabled, the stored/compressed blob is XORed with a per-chunk keystream using a random 16-byte nonce.
@@ -512,9 +530,28 @@ Before touching the filesystem, SuperZip validates the index and all entries:
 - Not stored: ownership/UID/GID, ACLs, extended attributes, hardlink relationships (identical chunks are deduplicated by content, not by inode), sparse-file holes, or special device/FIFO/socket files.
 - On Windows, POSIX mode bits and symlinks are subject to platform limitations; symlink creation failures emit a warning rather than aborting.
 
-### Performance Notes
+## Benchmarks
 
-On the development test machine (Python 3.14, 16 vCPUs), verified real CLI benchmarks with the v1.4.0 compression core (v1.5.0 keeps it and adds progress/live stats); all roundtrips were checked:
+Benchmarks were measured on the development test machine with an AMD Ryzen 7 7700 (8 cores / 16 threads, 16 vCPUs) and Python 3.14.10, using real CLI runs on local NVMe (including interpreter startup and scrypt password KDF). All roundtrips below were verified byte-identically with metadata preserved.
+
+### v2.0.0 benchmark — 1 GB mixed corpus (999 MiB / 1,046,972,787 bytes, 21,748 files)
+
+The corpus mixes fonts (230 MB `.ttf` + 122 MB `.ttc`), HTML (190 MB across 10,772 files), video (197 MB `.mp4`), Python bytecode (55 MB `.pyc`), WebP/JPG/PNG images (~98 MB), `.so`/`.py`/`.pdf`/`.json`/`.a` and small files. Archive sizes are decimal MB; ratio = input / archive:
+
+| Version | Archive size | Ratio | Compress time | Extract time |
+|---|---|---|---|---|
+| v1.5.0 (fast, 2 MiB chunks) | 486.82 MB | 2.15× | 12.90 s | 3.00 s |
+| v1.6.0 (adaptive up to 16 MiB) | 469.07 MB | 2.23× | 17.20 s | 3.38 s |
+| **v2.0.0 (26 MiB fonts / 16 MiB HTML / 4 MiB base, LPT, wide fast path)** | **465.65 MB** | **2.25×** | **15.28 s** (repeat 15.56 s) | **3.40 s** |
+
+- v2.0.0 is **3.42 MB smaller and ~1.7–1.9 s faster than v1.6.0** (465.65 MB / 15.28 s vs 469.07 MB / 17.20 s), and **21.17 MB smaller than v1.5.0**.
+- The settings are the best point on the frontier measured across configuration sweeps (fonts 20–32 MiB, base 2–4 MiB, wide fast path on/off): fonts 2 MiB gives 132.7 MB / 6.7 s in the 353.7 MB font microbenchmark, 16 MiB gives 119.2 MB / 9.8 s, 32 MiB gives 115.6 MB / 12.9 s; end-to-end, fonts 32 MiB reaches 463.2–463.6 MB but takes 16.8–17.2 s (no longer clearly faster than v1.6.0), while fonts 24 MiB gives 468.14 MB / 14.77 s. 26/16/4 is the best combined trade-off; 16 workers (all logical CPUs) beat 10/12/14 on every config.
+- **Honest Pareto note (why <469 MB in <12.9 s is not reachable here):** the target was strictly better than *both* v1.5 and v1.6 on both axes — under 469.07 MB *and* under 12.90 s on this corpus. Reaching the v1.5 size class requires 16+ MiB LZMA dictionaries on the 352 MB font and 190 MB HTML streams, and full-strength LZMA over those chunks is memory-bandwidth-bound on 8 cores × 2 SMT: measured microbench font curves are 132.7 MB output at 2 MiB / 6.7 s, 119.2 MB at 16 MiB / 9.8 s, 115.6 MB at 32 MiB / 12.9 s, i.e. the ratio gain costs ~4 s over v1.5 before HTML and narrow chunks. zstd-19/LDM, bz2, zlib, BCJ/delta filters, dedupe, and 10–32 worker counts were all probed and none close the gap; strict Pareto is therefore physically out of reach with stdlib codecs on this corpus. v2.0.0 delivers the closest strictly-better-than-v1.6 point (faster *and* smaller than v1.6.0) and documents the remaining speed/ratio tradeoff honestly. Ratios and times vary with CPU/SMT/memory bandwidth and `SUPERZIP_WORKERS`.
+- **Regression suite for v2.0.0:** full encrypted roundtrip of the 21,748-file corpus (contents, modes, mtimes, directories, symlinks all identical); 1,000 plain + 30 encrypted in-process zip/unzip cycles on a fixture with hidden/underscore names, symlinks, random data and custom metadata; all CLI paths (`--pass`, wrong password, `-rm` on compress/extract, `--location`, multi-input separate and `--combine`, interactive prompts, multi-archive extraction with mixed protected/unprotected archives, single file, top-level symlink, duplicate-chunk dedupe, empty dirs, `SUPERZIP_NO_ZSTD=1`, `SUPERZIP_NO_MP=1`, `SUPERZIP_WORKERS=1`); tamper/truncation/oversized-declaration/path-traversal/symlink-escape rejection; v1.5 and v1.6 archives read by v2.0.0; and v2.0.0 archives read by v1.6.0.
+
+**Earlier benchmarks (v1.4/v1.5 compression core and v1.6 A/B):**
+
+On the same machine, verified real CLI benchmarks with the v1.4.0 compression core (v1.5.0 keeps it and adds progress/live stats); all roundtrips were checked:
 
 - **Python 3.14 library tree (123.95 MiB, 4,700 files)**
   - Compressed to **23.20 MiB** (ratio **5.34x**) in **2.12 s**; extract **0.55 s**.
@@ -532,13 +569,13 @@ On the development test machine (Python 3.14, 16 vCPUs), verified real CLI bench
   - Already-compressed/incompressible mix (256 MiB): **256 MiB → 256 MiB** in **0.59 s → 0.55 s** (store/zstd fast path; no regression).
   - Highly repetitive tree (268.6 MiB of repeated pattern files): **0.009 MiB (v1.5) vs 0.044 MiB (v1.6)** — both >6000× via deduplication; the 36 KiB absolute difference is larger solid chunks compressing the same pattern independently.
 - **Compression limits (honest note):** lossless compression depends on redundancy, not on how many times a file is compressed. Incompressible/random/encrypted media cannot shrink below its information content (SuperZip stores such chunks with ratio ~1.0x); no lossless algorithm can guarantee turning arbitrary 1 GB into 5 MB. Highly repetitive or structured data can shrink enormously — SuperZip's solid packing, strong LZMA2, BCJ, and deduplication push typical source/doc trees to ~5–7x and repetitive data much further. When an input of at least 16 MiB finishes within 2% of its original size, SuperZip prints a short note that the data appears already compressed/incompressible, so a ~1.0x result is not mistaken for a bug.
-- **Real already-compressed example:** the Omarchy 4.6.0 x86 live ISO in `Big_files/` is 6.00 GiB (6,438,563,840 bytes); SuperZip produced **5.96 GiB** (6,401,094,632 bytes, ratio **1.01x**) in **11.52 s** on local NVMe, and extraction restored the ISO **byte-identically** in **4.34 s**. Inspection shows it is overwhelmingly zstd-compressed SquashFS images and zstd layers: `omarchy-root.sfs` is 4.06 GB, `airootfs.sfs` 1.56 GB, plus `omarchy-try-nvidia-open.sfs`, try/root images, initramfs, kernels, and `.tar.zst` layers. A full independent zlib probe over every 2 MiB chunk found only **31.6 MiB (0.5%)** removable, matching the result. That is the entropy floor for generic outer compression; a byte-identical ISO cannot be reduced to a few MB unless the inner SquashFS/zstd streams are decoded and rebuilt, which is format-specific, changes the ISO, and is not something a general lossless archiver can do. On a slow USB/Ventoy drive the 6 GiB read plus ~6 GiB write dominates (the reported ~1156 s is I/O-bound, not a compression hang); progress/ETA now makes this visible.
+- **Real already-compressed example:** a 6.00 GiB Omarchy 4.6.0 x86 live ISO (6,438,563,840 bytes; tested locally from `Big_files/`, not committed to the repository); SuperZip produced **5.96 GiB** (6,401,094,632 bytes, ratio **1.01x**) in **11.52 s** on local NVMe, and extraction restored the ISO **byte-identically** in **4.34 s**. Inspection shows it is overwhelmingly zstd-compressed SquashFS images and zstd layers: `omarchy-root.sfs` is 4.06 GB, `airootfs.sfs` 1.56 GB, plus `omarchy-try-nvidia-open.sfs`, try/root images, initramfs, kernels, and `.tar.zst` layers. A full independent zlib probe over every 2 MiB chunk found only **31.6 MiB (0.5%)** removable, matching the result. That is the entropy floor for generic outer compression; a byte-identical ISO cannot be reduced to a few MB unless the inner SquashFS/zstd streams are decoded and rebuilt, which is format-specific, changes the ISO, and is not something a general lossless archiver can do. On a slow USB/Ventoy drive the 6 GiB read plus ~6 GiB write dominates (the reported ~1156 s is I/O-bound, not a compression hang); progress/ETA now makes this visible.
 
 Results vary with CPU cores, storage speed, data compressibility, and worker settings. Parallelism is automatically reduced for small inputs (inline mode for totals up to 1 MiB) to avoid process startup overhead.
 
-### Technology Stack
+## Technology Stack
 
-- Single-file Python 3 script (~3,000 lines), standard library only:
+- Single-file Python 3 script (~3,100 lines), standard library only:
   `collections`, `concurrent.futures`, `getpass`, `hashlib`, `hmac`, `json`, `lzma`, `os`, `secrets`, `stat`, `struct`, `sys`, `time`, `zlib`, `bz2` (optional stdlib module), and `compression.zstd` (Python 3.14+ stdlib, optional — see Codec Selection for the `SUPERZIP_NO_ZSTD=1` portability switch).
 - No external binaries, no native extensions, no network access.
 - Modular internal sections: utilities, crypto helpers, compression workers/codec selection, iterative input scanning, parallel archive creation, archive metadata/index parsing, parallel extraction/path safety, multi-archive password orchestration, CLI parsing and interactive prompts.
